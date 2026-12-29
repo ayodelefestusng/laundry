@@ -1332,6 +1332,29 @@ def create_commission_on_paid(sender, instance, created, **kwargs):
             net_dignity_commission=net_dig
         )
 
+class InjectionStation(models.Model):
+    name = models.CharField(max_length=150, unique=True, db_index=True)
+    town = models.ForeignKey(
+        Town,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='injection_stations',
+    )
+    created_date = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        ordering = ['name']
+        indexes = [
+            models.Index(fields=['name'], name='idx_inj_station_name'),
+        ]
+
+    def __str__(self):
+        if self.town:
+            return f"{self.name} ({self.town.name})"
+        return self.name
+
+
 class Feeder(models.Model):
     BAND_CHOICES = [
         ('A', 'Band A'),
@@ -1376,6 +1399,22 @@ class Feeder(models.Model):
         db_index=True,
         help_text="Controls public visibility across dashboards and reporting forms"
     )
+    station = models.ForeignKey(
+        InjectionStation,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='feeders',
+        db_index=True,
+    )
+    primary_tid = models.OneToOneField(
+        'Terminal',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='primary_for_feeder',
+    )
+    created_date = models.DateTimeField(default=timezone.now, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     @property
@@ -1447,6 +1486,12 @@ class Feeder(models.Model):
                 if g and g not in groups:
                     groups.append(g)
             self.whatsapp_group = ', '.join(groups)
+
+        if self.primary_tid_id is not None:
+            if self.primary_tid.feeder_id != self.id:
+                raise ValidationError({
+                    'primary_tid': 'Primary terminal must belong to this feeder.'
+                })
 
     def save(self, *args, **kwargs):
         self.full_clean()
@@ -1567,6 +1612,201 @@ class PowerStatus(models.Model):
 
 # Alias for backward compatibility with status logging views
 PowerStatusLog = PowerStatus
+
+
+class Terminal(models.Model):
+    TELCO_CHOICES = [
+        ('MTN', 'MTN'),
+        ('Airtel', 'Airtel'),
+        ('Glo', 'Glo'),
+        ('9mobile', '9mobile'),
+    ]
+
+    tid = models.CharField(
+        max_length=32,
+        unique=True,
+        db_index=True,
+        blank=True,
+        help_text="Unique terminal identifier (auto-generated if left blank)",
+    )
+    name = models.CharField(max_length=150)
+    town = models.ForeignKey(
+        Town,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='terminals',
+    )
+    feeder = models.ForeignKey(
+        Feeder,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='terminals',
+        db_index=True,
+    )
+    auth_code = models.CharField(
+        max_length=64,
+        blank=True,
+        help_text="Terminal authentication credential (auto-generated if left blank)",
+    )
+    created_date = models.DateTimeField(default=timezone.now, db_index=True)
+    telco = models.CharField(max_length=20, choices=TELCO_CHOICES, default='MTN', db_index=True)
+    msisdn = models.CharField(max_length=30, blank=True, db_index=True)
+    address = models.TextField(blank=True)
+    gps = models.CharField(max_length=100, blank=True)
+    data_expiry = models.DateField(null=True, blank=True, db_index=True)
+    custodian_address = models.TextField(blank=True)
+    custodian_name = models.CharField(max_length=150, blank=True)
+    custodian_email = models.EmailField(blank=True)
+
+    # Operational & monitoring metadata
+    is_active = models.BooleanField(default=True, db_index=True)
+    last_seen = models.DateTimeField(null=True, blank=True, db_index=True)
+    firmware_version = models.CharField(max_length=50, default='arduino v1')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['tid']
+        indexes = [
+            models.Index(fields=['tid'], name='idx_terminal_tid'),
+            models.Index(fields=['feeder', 'is_active'], name='idx_terminal_feeder_active'),
+            models.Index(fields=['last_seen'], name='idx_terminal_last_seen'),
+        ]
+
+    @staticmethod
+    def generate_unique_tid():
+        existing = set(Terminal.objects.values_list('tid', flat=True))
+        numeric_ids = [int(t) for t in existing if str(t).isdigit()]
+        next_num = (max(numeric_ids) + 1) if numeric_ids else 1
+        candidate = f"{next_num:04d}"
+        while candidate in existing:
+            next_num += 1
+            candidate = f"{next_num:04d}"
+        return candidate
+
+    @staticmethod
+    def generate_auth_code(length=16):
+        import secrets
+        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
+        return "".join(secrets.choice(alphabet) for _ in range(length))
+
+    def rotate_auth_code(self, save=True):
+        self.auth_code = self.generate_auth_code()
+        if save:
+            self.save(update_fields=['auth_code', 'updated_at'])
+        return self.auth_code
+
+    @property
+    def is_primary(self):
+        return bool(self.feeder_id and getattr(self.feeder, 'primary_tid_id', None) == self.id)
+
+    @property
+    def priority_label(self):
+        return 'PRIMARY' if self.is_primary else 'SECONDARY'
+
+    def connectivity_status(self, offline_threshold_minutes=45):
+        latest_ts = self.last_seen
+        if latest_ts is None:
+            latest_hb = self.heartbeats.order_by('-received_at').values_list('received_at', flat=True).first()
+            latest_ts = latest_hb
+        if latest_ts is None:
+            return 'Never reported'
+        age = timezone.now() - latest_ts
+        if age.total_seconds() <= offline_threshold_minutes * 60:
+            return 'Online'
+        return 'Offline'
+
+    def clean(self):
+        super().clean()
+        if self.pk:
+            # Prevent unlinking a terminal that is currently designated as its feeder's primary_tid
+            primary_feeder = getattr(self, 'primary_for_feeder', None)
+            if primary_feeder and self.feeder_id != primary_feeder.id:
+                raise ValidationError({
+                    'feeder': f"Cannot reassign or unlink {self.tid} while it is the primary terminal for {primary_feeder.name}."
+                })
+
+    def save(self, *args, **kwargs):
+        if not self.tid:
+            self.tid = self.generate_unique_tid()
+        if not self.auth_code:
+            self.auth_code = self.generate_auth_code()
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        feeder_label = self.feeder.name if self.feeder else 'Unassigned'
+        return f"{self.tid} - {self.name} ({feeder_label})"
+
+
+class TerminalHeartbeat(models.Model):
+    terminal = models.ForeignKey(
+        Terminal,
+        on_delete=models.CASCADE,
+        related_name='heartbeats',
+        db_index=True,
+    )
+    feeder = models.ForeignKey(
+        Feeder,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='heartbeats',
+    )
+    feeder_name = models.CharField(max_length=255)
+    power_status = models.CharField(max_length=20)
+    received_at = models.DateTimeField(default=timezone.now, db_index=True)
+    device_timestamp = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-received_at']
+        indexes = [
+            models.Index(fields=['terminal', '-received_at'], name='idx_hb_terminal_received'),
+            models.Index(fields=['received_at'], name='idx_hb_received_at'),
+        ]
+
+    def __str__(self):
+        return f"{self.terminal.tid} ({self.feeder_name}) - {self.power_status} @ {self.received_at}"
+
+
+class TerminalTelemetry(models.Model):
+    PRIORITY_CHOICES = [
+        ('PRIMARY', 'Primary'),
+        ('SECONDARY', 'Secondary'),
+    ]
+
+    terminal = models.ForeignKey(
+        Terminal,
+        on_delete=models.CASCADE,
+        related_name='telemetry_records',
+        db_index=True,
+    )
+    feeder = models.ForeignKey(
+        Feeder,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='telemetry_records',
+        db_index=True,
+    )
+    priority = models.CharField(max_length=20, choices=PRIORITY_CHOICES, default='SECONDARY', db_index=True)
+    timestamp = models.BigIntegerField(db_index=True)
+    status = models.CharField(max_length=20)
+    peak_a0 = models.IntegerField(default=0)
+    received_at = models.DateTimeField(default=timezone.now, db_index=True)
+    device_timestamp = models.DateTimeField(null=True, blank=True)
+    message_id = models.CharField(max_length=64, unique=True, null=True, blank=True, db_index=True)
+
+    class Meta:
+        ordering = ['-received_at']
+        indexes = [
+            models.Index(fields=['terminal', '-received_at'], name='idx_tel_terminal_received'),
+            models.Index(fields=['feeder', '-received_at'], name='idx_tel_feeder_received'),
+        ]
+
+    def __str__(self):
+        return f"{self.terminal.tid} [{self.priority}] {self.status} @ {self.received_at}"
 
 class Transformer(models.Model):
     PUBLICATION_CHOICES = [

@@ -10,7 +10,7 @@ from django.utils.safestring import mark_safe
 
 from .models import (Comment, CustomUser, Order, OrderItem, Package,
                      ServiceCategory,Tenant, TenantAttribute, Workflow, WorkflowStage, WorkflowInstance, WorkflowHistory,
-                     ServiceChoices,PremiumClient,QR,DeliveryPricing, Color,Cluster, State, Town,Feeder,Transformer,PowerStatus,IncidentSequence,Incident,DailyFeederMetric,School_tenant,Student_profile,Attendance_log)
+                     ServiceChoices,PremiumClient,QR,DeliveryPricing, Color,Cluster, State, Town,InjectionStation,Feeder,Transformer,PowerStatus,Terminal,TerminalHeartbeat,TerminalTelemetry,IncidentSequence,Incident,DailyFeederMetric,School_tenant,Student_profile,Attendance_log)
 
 from .landing_models import (
     LandingCarousel, LandingText, LandingValue, LandingCommitment, 
@@ -144,11 +144,71 @@ class TransformerAdmin(admin.ModelAdmin):
     search_fields = ('name', 'transformer_code', 'feeder__name')
     list_filter = ('publication_status', 'is_active', 'feeder')
 
+@admin.register(InjectionStation)
+class InjectionStationAdmin(admin.ModelAdmin):
+    list_display = ('name', 'town', 'created_date')
+    search_fields = ('name', 'town__name')
+    list_filter = ('town',)
+
+
+class TerminalInline(admin.TabularInline):
+    model = Terminal
+    fk_name = 'feeder'
+    extra = 0
+    fields = ('tid', 'name', 'telco', 'msisdn', 'is_active', 'firmware_version', 'last_seen')
+    readonly_fields = ('tid', 'last_seen')
+
+
+@admin.register(Terminal)
+class TerminalAdmin(admin.ModelAdmin):
+    list_display = (
+        'tid',
+        'name',
+        'feeder',
+        'role_badge',
+        'connectivity_badge',
+        'is_active',
+        'telco',
+        'msisdn',
+        'firmware_version',
+        'last_seen',
+    )
+    list_filter = ('is_active', 'telco', 'feeder', 'town', 'firmware_version')
+    search_fields = ('tid', 'name', 'msisdn', 'custodian_name', 'custodian_email', 'feeder__name')
+    readonly_fields = ('created_date', 'updated_at', 'last_seen')
+
+    @admin.display(description="Role")
+    def role_badge(self, obj):
+        return 'PRIMARY' if obj.is_primary else 'SECONDARY'
+
+    @admin.display(description="Connectivity")
+    def connectivity_badge(self, obj):
+        return obj.connectivity_status()
+
+
+@admin.register(TerminalHeartbeat)
+class TerminalHeartbeatAdmin(admin.ModelAdmin):
+    list_display = ('terminal', 'feeder_name', 'power_status', 'received_at', 'device_timestamp')
+    list_filter = ('power_status', 'received_at')
+    search_fields = ('terminal__tid', 'feeder_name')
+    readonly_fields = ('received_at',)
+
+
+@admin.register(TerminalTelemetry)
+class TerminalTelemetryAdmin(admin.ModelAdmin):
+    list_display = ('terminal', 'feeder', 'priority', 'status', 'peak_a0', 'received_at', 'message_id')
+    list_filter = ('priority', 'status', 'received_at')
+    search_fields = ('terminal__tid', 'feeder__name', 'message_id')
+    readonly_fields = ('received_at',)
+
+
 @admin.register(Feeder)
 class FeederAdmin(admin.ModelAdmin):
-    inlines = [TransformerInline]
+    inlines = [TransformerInline, TerminalInline]
     list_display = (
         'name',
+        'station',
+        'primary_tid',
         'band',
         'publication_status',
         'live_status_badge',
@@ -161,7 +221,7 @@ class FeederAdmin(admin.ModelAdmin):
         'view_logs_link',
         'created_at',
     )
-    list_filter = ('publication_status', 'band', 'created_at')
+    list_filter = ('publication_status', 'band', 'station', 'created_at')
     search_fields = (
         'name',
         'transformers__name',
@@ -178,7 +238,7 @@ class FeederAdmin(admin.ModelAdmin):
     readonly_fields = ('created_at',)
     fieldsets = (
         ('Feeder Information', {
-            'fields': ('name', 'band', 'publication_status', 'created_at')
+            'fields': ('name', 'station', 'primary_tid', 'band', 'publication_status', 'created_date', 'created_at')
         }),
         ('Hardware Info', {
             'fields': ('registered_phone', 'msisdn', 'sim_serial')
