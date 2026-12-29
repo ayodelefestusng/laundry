@@ -2752,7 +2752,7 @@ def export_commission_csv(request):
 
 
 def utility(request):
-    return HttpResponse("this is a utility page 29122026 ")
+    return HttpResponse("this is a utility page 29122026 v2 ")
 
 import calendar
 import pytz
