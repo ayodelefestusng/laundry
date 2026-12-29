@@ -35,6 +35,9 @@ WORKDIR /app
 # Copy only the built app + venv from builder
 COPY --from=builder /app /app
 
+# Collect static files (including Django admin assets) for WhiteNoise
+RUN SECRET_KEY=collectstatic-build-key python manage.py collectstatic --noinput
+
 # Expose port
 EXPOSE 8000
 
